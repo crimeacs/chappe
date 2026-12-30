@@ -1,12 +1,11 @@
 from types import SimpleNamespace
 
-import chappe.cli as cli
 from typer.testing import CliRunner
 
+from chappe import cli
 from chappe.cli import app
 from chappe.config import ChappeConfig
 from chappe.store import Store
-
 
 runner = CliRunner()
 

@@ -3,9 +3,10 @@ from copy import deepcopy
 import pytest
 from typer.testing import CliRunner
 
-import chappe.cli as cli
 import chappe.comment_read as comment_module
-from chappe.comment_read import SERVER_ID_UNIT as U, read_comments, validate_public_post_url
+from chappe import cli
+from chappe.comment_read import SERVER_ID_UNIT as U
+from chappe.comment_read import read_comments, validate_public_post_url
 from chappe.errors import ChappeError
 
 URL = "https://t.me/nn_for_science/2740"
@@ -186,7 +187,8 @@ def photo_gateway(tmp_path, *, complete=True):
     }
 
     class PhotoGateway:
-        calls = []
+        def __init__(self):
+            self.calls = []
 
         def send(self, query, **kwargs):
             self.calls.append(query)

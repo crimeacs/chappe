@@ -58,7 +58,7 @@ class ChappeConfig:
     raw: dict[str, Any]
 
     @classmethod
-    def load(cls, config_path: Path | None = None) -> "ChappeConfig":
+    def load(cls, config_path: Path | None = None) -> ChappeConfig:
         path = Path(config_path).expanduser() if config_path else paths.default_config_path()
         raw: dict[str, Any] = {}
         if path.exists():

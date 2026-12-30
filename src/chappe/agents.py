@@ -6,7 +6,6 @@ from pathlib import Path
 
 from .errors import ChappeError, ExitCode
 
-
 HOST_TARGETS = {
     "codex": ".codex/skills/chappe",
     "claude-code": ".claude/commands/chappe",

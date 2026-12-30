@@ -1,12 +1,12 @@
 from __future__ import annotations
 
+import itertools
 import re
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from statistics import mean, median
 from typing import Any
-from zoneinfo import ZoneInfo
-
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 STOPWORDS = {
     "and",
@@ -124,7 +124,7 @@ def post_timing_analysis(
 ) -> dict[str, Any]:
     try:
         tz = ZoneInfo(timezone_name)
-    except Exception:
+    except (ZoneInfoNotFoundError, ValueError):
         tz = timezone.utc
         timezone_name = "UTC"
 
@@ -158,7 +158,7 @@ def post_timing_analysis(
     dates = sorted(local_dt for _, local_dt in dated)
     gaps = [
         (current - previous).total_seconds() / 3600
-        for previous, current in zip(dates, dates[1:])
+        for previous, current in itertools.pairwise(dates)
         if current > previous
     ]
     span_days = max((dates[-1] - dates[0]).total_seconds() / 86400, 1) if len(dates) > 1 else 0
@@ -218,7 +218,7 @@ def share_velocity_analysis(
     intervals: list[dict[str, Any]] = []
     for post_id, rows in grouped.items():
         ordered = sorted(rows, key=lambda row: row.get("captured_at") or "")
-        for previous, current in zip(ordered, ordered[1:]):
+        for previous, current in itertools.pairwise(ordered):
             previous_at = parse_datetime(previous.get("captured_at"))
             current_at = parse_datetime(current.get("captured_at"))
             post_date = post_dates.get(post_id)

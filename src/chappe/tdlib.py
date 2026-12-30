@@ -5,6 +5,7 @@ import json
 import os
 import time
 from base64 import b64encode
+from contextlib import suppress
 from datetime import datetime, timezone
 from typing import Any
 
@@ -24,10 +25,10 @@ class TDLibUnavailable(ChappeError):
 
 def tdjson_available() -> bool:
     try:
-        import tdjson  # noqa: F401
+        _load_tdjson_module()
 
         return True
-    except Exception:
+    except TDLibUnavailable:
         return False
 
 
@@ -140,20 +141,16 @@ class TDLibGateway:
         if self._tdjson and self._client:
             return
         self._tdjson = _load_tdjson_module()
-        try:
+        with suppress(AttributeError, RuntimeError, OSError):
             self._tdjson.td_execute(
                 json.dumps({"@type": "setLogVerbosityLevel", "new_verbosity_level": 0}).encode("utf-8")
             )
-        except Exception:
-            pass
         self._client = self._tdjson.td_create_client_id()
 
     def close(self) -> None:
         if self._tdjson and self._client:
-            try:
+            with suppress(ChappeError, RuntimeError, OSError):
                 self.send({"@type": "close"}, timeout=1)
-            except Exception:
-                pass
         self._tdjson = None
         self._client = None
 
@@ -276,10 +273,7 @@ class TDLibGateway:
             return state
 
     def authorization_state(self) -> dict[str, Any]:
-        try:
-            return self.configure()
-        except ChappeError:
-            raise
+        return self.configure()
 
     def login_interactive(
         self,

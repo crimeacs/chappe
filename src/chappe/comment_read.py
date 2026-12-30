@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import hashlib
-from pathlib import Path
 import re
 import shutil
+from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from .errors import ChappeError, ExitCode

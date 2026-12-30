@@ -99,7 +99,6 @@ def test_tdlib_client_disables_native_logs(monkeypatch, tmp_path):
 
         def td_execute(self, payload):
             self.executed.append(json.loads(payload.decode("utf-8")))
-            return None
 
         def td_create_client_id(self):
             return 1
