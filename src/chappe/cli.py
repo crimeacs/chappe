@@ -5,10 +5,12 @@ import os
 import platform
 import shlex
 import shutil
+import sqlite3
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
-from typing import Any, Optional
+from typing import Any
 
 import typer
 
@@ -37,7 +39,6 @@ from .tdlib import (
     normalize_message,
     tdjson_available,
 )
-
 
 app = typer.Typer(
     no_args_is_help=False,
@@ -186,6 +187,40 @@ def _sync_metric_quality(
         "comment_error_count": len(comment_errors),
         "warnings": warnings,
         "notes": notes,
+    }
+
+
+def _parse_post_datetime(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _sync_freshness(posts: list[dict[str, Any]], *, max_newest_age_hours: float | None = None) -> dict[str, Any]:
+    dates = [
+        parsed
+        for parsed in (_parse_post_datetime(post.get("date")) for post in posts)
+        if parsed is not None
+    ]
+    newest = max(dates) if dates else None
+    now = datetime.now(timezone.utc)
+    age_hours = ((now - newest).total_seconds() / 3600) if newest else None
+    stale = (
+        max_newest_age_hours is not None
+        and age_hours is not None
+        and age_hours > max_newest_age_hours
+    )
+    return {
+        "newest_post_date": newest.isoformat() if newest else None,
+        "newest_post_age_hours": round(age_hours, 3) if age_hours is not None else None,
+        "max_newest_age_hours": max_newest_age_hours,
+        "stale": bool(stale),
     }
 
 
@@ -560,7 +595,7 @@ def _store_overview(cfg: ChappeConfig, *, channel: str | None = None) -> dict[st
     try:
         overview = Store(cfg.storage.sqlite_path).overview(channel=channel)
         return {"ok": True, **overview}
-    except Exception as exc:  # pragma: no cover - diagnostic guard
+    except (OSError, sqlite3.Error, ChappeError) as exc:  # pragma: no cover - diagnostic guard
         return {"ok": False, "sqlite_path": str(cfg.storage.sqlite_path), "error": str(exc)}
 
 
@@ -883,7 +918,7 @@ def _onboarding_payload(
 def main(
     ctx: typer.Context,
     pretty: bool = typer.Option(False, "--pretty", help="Pretty-print JSON output."),
-    config: Optional[Path] = typer.Option(None, "--config", help="Path to config.toml."),
+    config: Path | None = typer.Option(None, "--config", help="Path to config.toml."),
     version: bool = typer.Option(False, "--version", help="Show version and exit."),
 ) -> None:
     if version:
@@ -900,8 +935,8 @@ def main(
 @app.command()
 def bootstrap(
     ctx: typer.Context,
-    channel_arg: Optional[str] = typer.Argument(None, help="Optional channel handle."),
-    channel: Optional[str] = typer.Option(None, "--channel", help="Channel to use for the first report."),
+    channel_arg: str | None = typer.Argument(None, help="Optional channel handle."),
+    channel: str | None = typer.Option(None, "--channel", help="Channel to use for the first report."),
     check_auth: bool = typer.Option(False, "--check-auth", help="Ask TDLib for live auth state."),
 ) -> None:
     """Collect first-run diagnostics and next commands."""
@@ -912,7 +947,7 @@ def bootstrap(
 @app.command()
 def onboard(
     ctx: typer.Context,
-    channel: Optional[str] = typer.Option(None, "--channel", help="Channel to tailor next commands for."),
+    channel: str | None = typer.Option(None, "--channel", help="Channel to tailor next commands for."),
     check_auth: bool = typer.Option(False, "--check-auth", help="Ask TDLib for live auth state."),
 ) -> None:
     """Show first-run setup state and next commands."""
@@ -923,10 +958,10 @@ def onboard(
 @app.command()
 def setup(
     ctx: typer.Context,
-    api_id: Optional[str] = typer.Option(None, "--api-id", help="Telegram API ID."),
-    api_hash: Optional[str] = typer.Option(None, "--api-hash", help="Telegram API hash."),
-    channel: Optional[str] = typer.Option(None, "--channel", help="Default channel handle."),
-    tdlib_key: Optional[str] = typer.Option(None, "--tdlib-key", help="Local TDLib DB key."),
+    api_id: str | None = typer.Option(None, "--api-id", help="Telegram API ID."),
+    api_hash: str | None = typer.Option(None, "--api-hash", help="Telegram API hash."),
+    channel: str | None = typer.Option(None, "--channel", help="Default channel handle."),
+    tdlib_key: str | None = typer.Option(None, "--tdlib-key", help="Local TDLib DB key."),
     force: bool = typer.Option(False, "--force", help="Overwrite existing config."),
 ) -> None:
     """Create a complete local config for agent-host use."""
@@ -969,7 +1004,7 @@ def doctor(ctx: typer.Context) -> None:
         store_error = None
         try:
             _store(ctx).connect().close()
-        except Exception as exc:  # pragma: no cover - defensive diagnostics
+        except (OSError, sqlite3.Error, ChappeError) as exc:  # pragma: no cover - defensive diagnostics
             store_ok = False
             store_error = str(exc)
         _emit(
@@ -1004,7 +1039,7 @@ def doctor(ctx: typer.Context) -> None:
 @config_app.command("init")
 def config_init(
     ctx: typer.Context,
-    path: Optional[Path] = typer.Option(None, "--path", help="Config path."),
+    path: Path | None = typer.Option(None, "--path", help="Config path."),
     force: bool = typer.Option(False, "--force", help="Overwrite existing config."),
 ) -> None:
     def run():
@@ -1028,9 +1063,9 @@ def auth_status(ctx: typer.Context) -> None:
 @auth_app.command("login")
 def auth_login(
     ctx: typer.Context,
-    phone: Optional[str] = typer.Option(None, "--phone", help="Phone number in international format."),
-    code: Optional[str] = typer.Option(None, "--code", help="Telegram login code."),
-    password: Optional[str] = typer.Option(None, "--password", help="Telegram 2FA password."),
+    phone: str | None = typer.Option(None, "--phone", help="Phone number in international format."),
+    code: str | None = typer.Option(None, "--code", help="Telegram login code."),
+    password: str | None = typer.Option(None, "--password", help="Telegram 2FA password."),
 ) -> None:
     def run():
         gateway = _gateway(ctx)
@@ -1106,62 +1141,91 @@ def channel_similar(ctx: typer.Context, channel: str) -> None:
 def sync(
     ctx: typer.Context,
     channel: str,
-    since: Optional[str] = typer.Option(None, "--since", help="ISO date hint. Stored in output metadata."),
+    since: str | None = typer.Option(None, "--since", help="ISO date hint. Stored in output metadata."),
     limit: int = typer.Option(100, "--limit", help="Maximum recent posts to sync."),
+    from_message_id: int = typer.Option(
+        0,
+        "--from-message-id",
+        help="Message id cursor for paging older chat history.",
+    ),
     comments: bool = typer.Option(False, "--comments", help="Also sync comment threads for posts with replies."),
     comment_limit_per_post: int = typer.Option(
         30,
         "--comment-limit-per-post",
         help="Maximum comments to sync per post when --comments is used.",
     ),
+    max_newest_age_hours: float | None = typer.Option(
+        None,
+        "--max-newest-age-hours",
+        help="Fail if the newest synced post is older than this many hours.",
+    ),
 ) -> None:
     """Sync recent channel posts into the local analytics store."""
 
     def run():
-        gateway = _gateway(ctx)
-        chat = gateway.resolve_chat(channel)
-        history = gateway.chat_history(chat["id"], limit=limit)
-        messages = history.get("messages", [])
-        posts = [normalize_message(msg, channel=channel, username=chat.get("username")) for msg in messages]
-        store = _store(ctx)
-        count = store.upsert_posts(channel, posts)
-        synced_comments = 0
-        comment_errors: list[dict[str, Any]] = []
-        if comments:
-            for post in posts:
-                if int(post.get("replies") or 0) <= 0:
-                    continue
-                try:
-                    thread = gateway.message_thread(
-                        chat["id"],
-                        post["id"],
-                        limit=comment_limit_per_post,
-                    )
-                    comment_rows = [
-                        normalize_message(msg, channel=channel, username=chat.get("username"))
-                        for msg in thread.get("messages", [])
-                    ]
-                    synced_comments += store.upsert_comments(channel, str(post["id"]), comment_rows)
-                except ChappeError as exc:
-                    comment_errors.append({"post_id": post["id"], "error": exc.message})
-        metric_quality = _sync_metric_quality(
-            messages,
-            posts,
-            comments_requested=comments,
-            synced_comments=synced_comments,
-            comment_errors=comment_errors,
-        )
-        gateway.close()
+        gateway: TDLibGateway | None = None
+        try:
+            gateway = _gateway(ctx)
+            chat = gateway.resolve_chat(channel)
+            history = gateway.chat_history(chat["id"], limit=limit, from_message_id=from_message_id)
+            messages = history.get("messages", [])
+            posts = [normalize_message(msg, channel=channel, username=chat.get("username")) for msg in messages]
+            store = _store(ctx)
+            count = store.upsert_posts(channel, posts)
+            synced_comments = 0
+            comment_errors: list[dict[str, Any]] = []
+            if comments:
+                for post in posts:
+                    if int(post.get("replies") or 0) <= 0:
+                        continue
+                    try:
+                        thread = gateway.message_thread(
+                            chat["id"],
+                            post["id"],
+                            limit=comment_limit_per_post,
+                        )
+                        comment_rows = [
+                            normalize_message(msg, channel=channel, username=chat.get("username"))
+                            for msg in thread.get("messages", [])
+                        ]
+                        synced_comments += store.upsert_comments(channel, str(post["id"]), comment_rows)
+                    except ChappeError as exc:
+                        comment_errors.append({"post_id": post["id"], "error": exc.message})
+            metric_quality = _sync_metric_quality(
+                messages,
+                posts,
+                comments_requested=comments,
+                synced_comments=synced_comments,
+                comment_errors=comment_errors,
+            )
+            freshness = _sync_freshness(posts, max_newest_age_hours=max_newest_age_hours)
+            if freshness["stale"]:
+                raise ChappeError(
+                    (
+                        f"Newest synced post for {channel} is stale: "
+                        f"{freshness['newest_post_date']} "
+                        f"({freshness['newest_post_age_hours']}h old; "
+                        f"threshold={max_newest_age_hours}h)."
+                    ),
+                    ExitCode.TELEGRAM_ERROR,
+                    details={"freshness": freshness},
+                    next_command=f"chappe sync {channel} --limit {limit} --comments",
+                )
+        finally:
+            if gateway is not None:
+                gateway.close()
         _emit(
             ctx,
             {
                 "ok": True,
                 "channel": channel,
                 "since": since,
+                "from_message_id": from_message_id,
                 "synced_posts": count,
                 "synced_comments": synced_comments,
                 "comment_errors": comment_errors,
                 "metric_quality": metric_quality,
+                "freshness": freshness,
                 "next_from_message_id": history.get("next_from_message_id"),
             },
         )
@@ -1280,6 +1344,62 @@ def post_report(ctx: typer.Context, channel: str, post_id: str) -> None:
                 next_command=f"chappe sync {channel}",
             )
         _emit(ctx, {"ok": True, "channel": channel, "post": post})
+
+    _handle(ctx, run)
+
+
+@comments_app.command("read")
+def comments_read(
+    ctx: typer.Context,
+    url: str,
+    page_size: int = typer.Option(100, "--page-size", help="TDLib page size,1–100."),
+    max_messages: int = typer.Option(10000, "--max-messages", help="Hard reply limit; incomplete reads exit nonzero."),
+    max_pages: int = typer.Option(1000, "--max-pages", help="Hard history request limit."),
+) -> None:
+    """Read the exact public post and all accessible raw comment text live."""
+    def run():
+        from .comment_read import read_comments, validate_public_post_url
+
+        validate_public_post_url(url)
+        gateway = TDLibGateway(_config(ctx))
+        try:
+            state = gateway.configure()
+            if state.get("@type") != "authorizationStateReady":
+                raise ChappeError("Telegram authorization is not ready.", ExitCode.AUTH_ERROR,
+                                  next_command="chappe auth status")
+            result = read_comments(gateway, url, page_size=page_size,
+                                   max_messages=max_messages, max_pages=max_pages)
+            _emit(ctx, result)
+            if not result["coverage"]["complete"]:
+                typer.echo("Comment read is incomplete; inspect coverage counters.", err=True)
+                raise typer.Exit(1)
+        finally:
+            gateway.close()
+
+    _handle(ctx, run)
+
+
+@comments_app.command("photo")
+def comments_photo(
+    ctx: typer.Context,
+    url: str,
+    message_id: int = typer.Option(..., "--message-id", help="Exact TDLib comment id from comments read."),
+    output: str = typer.Option(..., "--output", help="New photo file outside the Chappe repository."),
+) -> None:
+    """Export only one explicitly selected public comment photo (max10MiB)."""
+    def run():
+        from .comment_read import download_comment_photo, validate_public_post_url
+
+        validate_public_post_url(url)
+        gateway = TDLibGateway(_config(ctx))
+        try:
+            state = gateway.configure()
+            if state.get("@type") != "authorizationStateReady":
+                raise ChappeError("Telegram authorization is not ready.", ExitCode.AUTH_ERROR,
+                                  next_command="chappe auth status")
+            _emit(ctx, download_comment_photo(gateway, url, message_id, output))
+        finally:
+            gateway.close()
 
     _handle(ctx, run)
 
@@ -1470,7 +1590,7 @@ def wrapped(
     ctx: typer.Context,
     channel: str,
     period: str = typer.Option("90d", "--period", help="Period label applied to the channel."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Output PNG path. Defaults to ~/.local/share/chappe/wrapped/<channel>-<period>.png"),
+    out: Path | None = typer.Option(None, "--out", help="Output PNG path. Defaults to ~/.local/share/chappe/wrapped/<channel>-<period>.png"),
     lang: str = typer.Option("en", "--lang", help="Caption language: en or ru."),
 ) -> None:
     """Render a shareable PNG dashboard for the channel + a caption template.
@@ -1635,7 +1755,7 @@ def agent_list(ctx: typer.Context) -> None:
 def agent_install(
     ctx: typer.Context,
     host: str,
-    dest: Optional[Path] = typer.Option(None, "--dest", help="Override install target."),
+    dest: Path | None = typer.Option(None, "--dest", help="Override install target."),
     force: bool = typer.Option(False, "--force", help="Overwrite existing assets."),
 ) -> None:
     def run():

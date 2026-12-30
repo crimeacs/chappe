@@ -678,7 +678,7 @@ def render_caption(
     lift = stats.get("best_format_by_lift") or stats.get("most_used_format") or "text"
     lift_rate = f"{stats.get('best_format_lift_rate', 0) * 100:.2f}%"
     most_used = stats.get("most_used_format") or "text"
-    question = stats.get("sample_question") or ("—" if lang == "en" else "—")
+    question = stats.get("sample_question") or "—"
     questions_count = stats.get("questions_count", 0)
 
     if lang == "ru":

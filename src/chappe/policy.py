@@ -27,7 +27,7 @@ def load_policy(path: Path) -> dict[str, Any]:
     else:
         try:
             data = yaml.safe_load(text)
-        except Exception:
+        except yaml.YAMLError:
             data = json.loads(text)
     if not isinstance(data, dict):
         raise ChappeError("Automation policy must be an object.", ExitCode.USAGE_ERROR)
