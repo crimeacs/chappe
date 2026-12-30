@@ -9,6 +9,7 @@ import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 import typer
@@ -16,6 +17,7 @@ import typer
 from . import __version__
 from .agents import agent_installation_status, available_hosts, install_agent_assets
 from .analytics import (
+    compare_channels,
     filter_posts_by_period,
     find_outliers,
     generate_ideas,
@@ -25,6 +27,7 @@ from .analytics import (
     share_velocity_analysis,
 )
 from .config import ChappeConfig, init_config, render_config
+from .dashboard import compute_dashboard_stats, render_caption, render_dashboard_png
 from .drafts import lint_draft
 from .errors import ChappeError, ExitCode
 from .output import emit, fail
@@ -352,6 +355,16 @@ def _setup_steps(cfg: ChappeConfig, *, channel: str | None = None) -> list[dict[
                     f"chappe ideas {target_arg} --count 20",
                 ],
                 "why": "Returns channel data; top posts; comments; draft ideas for agents.",
+            },
+            {
+                "id": "publish_wrapped_dashboard",
+                "status": "todo",
+                "command": f"chappe wrapped {target_arg} --period 90d",
+                "why": (
+                    "Render a shareable 'chappe-wrapped' PNG of the channel and a ready "
+                    "caption. Posting it to the channel itself gives the operator a free "
+                    "engagement post and credits Chappe in the footer."
+                ),
             },
         ]
     )
@@ -700,6 +713,19 @@ def _fastest_path_to_value(
                 "why": "Forward counts show which posts traveled outside the channel.",
             }
         )
+        if posts_available >= 20:
+            steps.append(
+                {
+                    "id": "render_wrapped_dashboard",
+                    "label": "Render a shareable PNG dashboard for the channel.",
+                    "command": f"chappe wrapped {channel_arg} --period 90d",
+                    "why": (
+                        "Auto-generates a 'chappe-wrapped' PNG plus a ready caption. "
+                        "Posting it to your own channel gives you a free engagement "
+                        "post that quietly credits Chappe in the footer."
+                    ),
+                }
+            )
         if comments_available > 0:
             steps.append(
                 {
@@ -1219,7 +1245,7 @@ def posts_top(
         allowed = {"forwards", "views", "replies", "reactions", "engagement", "engagement_score"}
         if by not in allowed:
             raise ChappeError(f"Unsupported metric: {by}", ExitCode.USAGE_ERROR, details={"allowed": sorted(allowed)})
-        posts = _store(ctx).list_posts(channel)
+        posts = filter_posts_by_period(_store(ctx).list_posts(channel), period)
         result = rank_posts(posts, by=by, limit=limit)
         metric_quality = _ranking_metric_quality(posts, by)
         _emit(
@@ -1265,7 +1291,7 @@ def posts_timing(
     limit: int = typer.Option(10, "--limit", help="Maximum timing buckets to return."),
 ) -> None:
     def run():
-        posts = filter_posts_by_period(_store(ctx).list_posts(channel, limit=5000), period)
+        posts = filter_posts_by_period(_store(ctx).list_posts(channel, limit=10000), period)
         timing = post_timing_analysis(posts, timezone_name=timezone_name, limit=limit)
         _emit(
             ctx,
@@ -1290,7 +1316,7 @@ def posts_velocity(
 ) -> None:
     def run():
         store = _store(ctx)
-        posts = filter_posts_by_period(store.list_posts(channel, limit=5000), period)
+        posts = filter_posts_by_period(store.list_posts(channel, limit=10000), period)
         snapshots = store.list_post_snapshots(channel)
         velocity = share_velocity_analysis(posts, snapshots, limit=limit)
         _emit(
@@ -1384,9 +1410,14 @@ def comments_mine(
     channel: str,
     period: str = typer.Option("180d", "--period", help="Requested period label."),
     limit: int = typer.Option(100, "--limit", help="Maximum comments to inspect."),
+    question_limit: int = typer.Option(
+        20,
+        "--question-limit",
+        help="Maximum audience questions to return.",
+    ),
 ) -> None:
     def run():
-        comments = _store(ctx).list_comments(channel, limit=limit)
+        comments = filter_posts_by_period(_store(ctx).list_comments(channel, limit=limit), period)
         terms = mine_terms([comment.get("text") or "" for comment in comments])
         questions = [comment for comment in comments if "?" in (comment.get("text") or "")]
         _emit(
@@ -1397,7 +1428,7 @@ def comments_mine(
                 "period": period,
                 "comments_scanned": len(comments),
                 "top_terms": terms,
-                "questions": questions[:20],
+                "questions": questions[: max(0, question_limit)],
                 "next_command": f"chappe post report {channel} <post_id>" if not comments else None,
             },
         )
@@ -1429,13 +1460,22 @@ def briefing(
 ) -> None:
     def run():
         store = _store(ctx)
-        posts = store.list_posts(channel, limit=1000)
-        comments = store.list_comments(channel, limit=1000)
+        all_posts = store.list_posts(channel)
+        all_comments = store.list_comments(channel)
+        posts = filter_posts_by_period(all_posts, period)
+        comments = filter_posts_by_period(all_comments, period)
         snapshots = store.list_post_snapshots(channel)
         top = rank_posts(posts, by="engagement", limit=20)
         data_quality = _briefing_data_quality(posts, comments)
-        timing = post_timing_analysis(filter_posts_by_period(posts, period), timezone_name="UTC", limit=8)
-        velocity = share_velocity_analysis(filter_posts_by_period(posts, period), snapshots, limit=8)
+        timing = post_timing_analysis(posts, timezone_name="UTC", limit=8)
+        velocity = share_velocity_analysis(posts, snapshots, limit=8)
+        post_dates = sorted(str(post["date"]) for post in posts if post.get("date"))
+        comment_dates = sorted(str(comment["date"]) for comment in comments if comment.get("date"))
+
+        def median_metric(key: str) -> float:
+            values = [int(post.get(key) or 0) for post in posts]
+            return round(float(median(values)), 6) if values else 0.0
+
         bundle = {
             "ok": True,
             "channel": channel,
@@ -1443,8 +1483,18 @@ def briefing(
             "budget": budget,
             "data_quality": data_quality,
             "summary": {
+                "posts_stored": len(all_posts),
                 "posts_available": len(posts),
+                "comments_stored": len(all_comments),
                 "comments_available": len(comments),
+                "first_post_date": post_dates[0] if post_dates else None,
+                "last_post_date": post_dates[-1] if post_dates else None,
+                "first_comment_date": comment_dates[0] if comment_dates else None,
+                "last_comment_date": comment_dates[-1] if comment_dates else None,
+                "median_views": median_metric("views"),
+                "median_forwards": median_metric("forwards"),
+                "median_replies": median_metric("replies"),
+                "median_reactions": median_metric("reactions"),
                 "top_terms": mine_terms([p.get("text") or "" for p in top], limit=20),
             },
             "top_posts": top,
@@ -1478,6 +1528,129 @@ def agent_context(
     budget: str = typer.Option("tokens:12000", "--budget"),
 ) -> None:
     briefing(ctx, channel=channel, period=period, budget=budget)
+
+
+@app.command("compare")
+def compare(
+    ctx: typer.Context,
+    channels: list[str] = typer.Argument(..., help="Two or more channel handles to compare."),
+    by: str = typer.Option("forwards", "--by", help="Metric: forwards, views, replies, reactions, engagement."),
+    limit: int = typer.Option(5, "--limit", help="Top posts per channel."),
+    period: str = typer.Option("365d", "--period", help="Date window applied to each channel."),
+) -> None:
+    def run():
+        allowed = {"forwards", "views", "replies", "reactions", "engagement", "engagement_score"}
+        if by not in allowed:
+            raise ChappeError(
+                f"Unsupported metric: {by}",
+                ExitCode.USAGE_ERROR,
+                details={"allowed": sorted(allowed)},
+            )
+        if len(channels) < 2:
+            raise ChappeError(
+                "compare requires at least two channels.",
+                ExitCode.USAGE_ERROR,
+                details={"channels_given": channels},
+            )
+        store = _store(ctx)
+        channel_posts: dict[str, list[dict[str, Any]]] = {}
+        metric_quality: dict[str, dict[str, Any]] = {}
+        unsynced: list[str] = []
+        for channel in channels:
+            posts = filter_posts_by_period(store.list_posts(channel, limit=5000), period)
+            channel_posts[channel] = posts
+            metric_quality[channel] = _ranking_metric_quality(posts, by)
+            if not posts:
+                unsynced.append(channel)
+        result = compare_channels(channel_posts, by=by, limit=limit)
+        for channel, quality in metric_quality.items():
+            if channel in result["per_channel"]:
+                result["per_channel"][channel]["metric_quality"] = quality
+        if unsynced:
+            next_commands = [f"chappe sync {channel} --limit 100 --comments" for channel in unsynced]
+        else:
+            next_commands = [f"chappe briefing {channel}" for channel in channels[:3]]
+        _emit(
+            ctx,
+            {
+                "ok": True,
+                "channels": channels,
+                "period": period,
+                **result,
+                "unsynced_channels": unsynced,
+                "next_commands": next_commands,
+            },
+        )
+
+    _handle(ctx, run)
+
+
+@app.command("wrapped")
+def wrapped(
+    ctx: typer.Context,
+    channel: str,
+    period: str = typer.Option("90d", "--period", help="Period label applied to the channel."),
+    out: Path | None = typer.Option(None, "--out", help="Output PNG path. Defaults to ~/.local/share/chappe/wrapped/<channel>-<period>.png"),
+    lang: str = typer.Option("en", "--lang", help="Caption language: en or ru."),
+) -> None:
+    """Render a shareable PNG dashboard for the channel + a caption template.
+
+    Designed to be the first post a new Chappe user publishes to their own
+    channel after onboarding — a generated 'chappe-wrapped' card that credits
+    Chappe in the footer and ships with a ready caption.
+    """
+
+    def run():
+        store = _store(ctx)
+        posts = filter_posts_by_period(store.list_posts(channel, limit=5000), period)
+        comments = store.list_comments(channel, limit=5000)
+        if not posts:
+            raise ChappeError(
+                f"No posts in local store for {channel}.",
+                ExitCode.NOT_FOUND,
+                next_command=f"chappe sync {channel} --limit 100 --comments",
+            )
+        stats = compute_dashboard_stats(posts, comments)
+        cfg = _config(ctx)
+        default_dir = cfg.storage.sqlite_path.parent / "wrapped"
+        target = Path(out) if out else default_dir / f"{channel.lstrip('@')}-{period}.png"
+        render_dashboard_png(channel, period, stats, target)
+        caption = render_caption(channel, period, stats, lang=lang)
+        caption_path = target.with_suffix(".txt")
+        caption_path.write_text(caption, encoding="utf-8")
+        _emit(
+            ctx,
+            {
+                "ok": True,
+                "channel": channel,
+                "period": period,
+                "lang": lang,
+                "png_path": str(target),
+                "caption_path": str(caption_path),
+                "caption_preview": caption,
+                "stats": {
+                    "posts": stats["posts"],
+                    "comments": stats["comments"],
+                    "mean_forward_rate": stats["mean_forward_rate"],
+                    "most_used_format": stats["most_used_format"],
+                    "best_format_by_lift": stats["best_format_by_lift"],
+                    "best_format_lift_rate": stats["best_format_lift_rate"],
+                    "top_posts": stats["top_posts"],
+                    "sample_question": stats["sample_question"],
+                },
+                "next_commands": [
+                    f"chappe draft create {channel} --file {caption_path}",
+                    "chappe automate enable publish",
+                    "chappe publish <draft_id> --commit",
+                ],
+                "growth_hint": (
+                    "Post this PNG + caption to your own channel. Chappe attribution in the "
+                    "footer turns each wrapped post into a quiet referral."
+                ),
+            },
+        )
+
+    _handle(ctx, run)
 
 
 @draft_app.command("create")
